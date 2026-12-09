@@ -34,6 +34,38 @@ def _configure_logging() -> None:
     )
 
 
+# The lead model. Every CLI subcommand defaults to its SSOT so existing
+# invocations are unchanged; --printer-id selects a sibling model's SSOT instead
+# (printers/<id>/maintenance.yaml), which is the only way a family model like the
+# G6040 (community report, issue #45) can be addressed without patching code.
+DEFAULT_PRINTER_ID = "canon-g6020"
+
+
+def _add_printer_id(parser: argparse.ArgumentParser) -> None:
+    """Add the shared --printer-id option to a subcommand parser."""
+    parser.add_argument(
+        "--printer-id",
+        default=DEFAULT_PRINTER_ID,
+        help=(
+            "printer SSOT directory under printers/ (default: canon-g6020). "
+            "Only use a model that has its own locked maintenance.yaml."
+        ),
+    )
+
+
+def _load_ssot(printer_id: str, log: Any) -> dict[str, Any] | None:
+    """Load printers/<printer_id>/maintenance.yaml, logging a clean refusal.
+
+    An unknown id must never fall back to another model's SSOT (and its locked
+    test_unit / write budget): return None so the caller can exit non-zero.
+    """
+    try:
+        return load_maintenance(printer_id)
+    except FileNotFoundError as exc:
+        log.error("maintenance_yaml.load_failed", printer_id=printer_id, err=str(exc))
+        return None
+
+
 _shutting_down = False
 
 
@@ -111,6 +143,7 @@ def cmd_read(argv: list[str]) -> int:
     )
     parser.add_argument("--timeout-ms", type=int, default=5000)
     parser.add_argument("--length", type=int, default=64)
+    _add_printer_id(parser)
     args = parser.parse_args(argv)
 
     # Imported here so the module stays importable without pyusb present.
@@ -122,7 +155,9 @@ def cmd_read(argv: list[str]) -> int:
     # through the same UUID/firmware gate as any other op. (A production caller
     # would query IPP get-printer-attributes at runtime; that lives in the
     # future HTTP API — here we gate against the locked unit identity.)
-    doc = load_maintenance()
+    doc = _load_ssot(args.printer_id, log)
+    if doc is None:
+        return 1
     fp = doc["protocol_fingerprint"]
     tu = doc["test_unit"]
     runtime = PrinterFingerprint(
@@ -141,6 +176,7 @@ def cmd_read(argv: list[str]) -> int:
                 arg=args.arg,
                 timeout_ms=args.timeout_ms,
                 length=args.length,
+                printer_id=args.printer_id,
             )
     except CanonToolError as exc:
         log.error("read.failed", err_type=type(exc).__name__, err=str(exc))
@@ -182,6 +218,7 @@ def cmd_reset(argv: list[str]) -> int:
         help="set the Service Tool checkbox bit (flags 0x01 -> 0x81)",
     )
     parser.add_argument("--timeout-ms", type=int, default=5000)
+    _add_printer_id(parser)
     args = parser.parse_args(argv)
 
     from .lockfile import charge_write, write_lock  # noqa: PLC0415
@@ -189,7 +226,9 @@ def cmd_reset(argv: list[str]) -> int:
     from .protocol import derive_reset_frame  # noqa: PLC0415
     from .types import CanonToolError, PrinterFingerprint  # noqa: PLC0415
 
-    doc = load_maintenance()
+    doc = _load_ssot(args.printer_id, log)
+    if doc is None:
+        return 1
     fp = doc["protocol_fingerprint"]
     tu = doc["test_unit"]
     runtime = PrinterFingerprint(
@@ -227,6 +266,7 @@ def cmd_reset(argv: list[str]) -> int:
                 execute=True,
                 checkbox=args.checkbox,
                 timeout_ms=args.timeout_ms,
+                printer_id=args.printer_id,
                 charge=_charge,
             )
     except CanonToolError as exc:
@@ -258,13 +298,16 @@ def cmd_replay_control(argv: list[str]) -> int:
         help="actually drive the control transfers (default: dry-run print only). Gated.",
     )
     parser.add_argument("--timeout-ms", type=int, default=5000)
+    _add_printer_id(parser)
     args = parser.parse_args(argv)
 
     from .lockfile import charge_write, write_lock  # noqa: PLC0415
     from .ops import replay_control_sequence  # noqa: PLC0415
     from .types import CanonToolError, PrinterFingerprint  # noqa: PLC0415
 
-    doc = load_maintenance()
+    doc = _load_ssot(args.printer_id, log)
+    if doc is None:
+        return 1
     fp = doc["protocol_fingerprint"]
     tu = doc["test_unit"]
     runtime = PrinterFingerprint(
@@ -280,6 +323,7 @@ def cmd_replay_control(argv: list[str]) -> int:
             _NoDevice(),  # never touched on a dry-run
             runtime_fingerprint=runtime,
             eeprom_dump_done=False,
+            printer_id=args.printer_id,
         )
         log.info(
             "replay_control.dry_run",
@@ -305,6 +349,7 @@ def cmd_replay_control(argv: list[str]) -> int:
                 eeprom_dump_done=False,  # CLI does not yet auto-dump; gate will refuse
                 execute=True,
                 timeout_ms=args.timeout_ms,
+                printer_id=args.printer_id,
                 charge=_charge,
             )
     except CanonToolError as exc:
@@ -368,12 +413,15 @@ def cmd_reset_native(argv: list[str]) -> int:  # noqa: PLR0915 — gated CLI: dr
         help="skip the trailing get_command(0x86) RECV (it is empty by design)",
     )
     parser.add_argument("--timeout-ms", type=int, default=5000)
+    _add_printer_id(parser)
     args = parser.parse_args(argv)
 
     from .ops import COMMIT_INSTRUCTION, reset_absorber_wicreset  # noqa: PLC0415
     from .types import CanonToolError, PrinterFingerprint  # noqa: PLC0415
 
-    doc = load_maintenance()
+    doc = _load_ssot(args.printer_id, log)
+    if doc is None:
+        return 1
     fp = doc["protocol_fingerprint"]
     tu = doc["test_unit"]
     runtime = PrinterFingerprint(
@@ -391,6 +439,7 @@ def cmd_reset_native(argv: list[str]) -> int:  # noqa: PLR0915 — gated CLI: dr
             eeprom_dump_done=False,
             region=args.region,
             verify_readback=not args.no_verify_readback,
+            printer_id=args.printer_id,
         )
         log.info(
             "reset_native.dry_run",
@@ -429,6 +478,7 @@ def cmd_reset_native(argv: list[str]) -> int:  # noqa: PLR0915 — gated CLI: dr
                 accept_derived=args.accept_derived,
                 region=args.region,
                 verify_readback=not args.no_verify_readback,
+                printer_id=args.printer_id,
                 # The live VENDOR_GET keyword read is 3 bytes; the functor-2 SEED is
                 # 4 bytes, so accept a 3-byte live read and 0x00-pad it to 4.
                 keyword_min_len=3,
